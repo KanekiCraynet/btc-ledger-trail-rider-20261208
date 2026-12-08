@@ -79,6 +79,7 @@ class Bot:
         self.fills_made = 0
         self.trail_peak = {}
         self.entry_step = {}
+        self._last_seen = {}  # asset -> close time of its last accepted line
 
     # -- ledger mirror ---------------------------------------------------
     def _equity(self):
@@ -178,6 +179,12 @@ class Bot:
         open_px, close_px = int(open_s), int(close_s)
         if open_px <= 0 or close_px <= 0:
             return HOLD
+        # Defensive: the harness sends one line per asset per step. A repeated
+        # line (same asset, same close) is answered hold without touching
+        # history or the mirror, so a duplicate can never corrupt either.
+        if self._last_seen.get(asset) == t:
+            return HOLD
+        self._last_seen[asset] = t
 
         if self._last_t is None or t != self._last_t:
             self.step_idx += 1
@@ -192,31 +199,39 @@ class Bot:
         dd = (self.peak - eq) / self.peak if self.peak > 0 else 0.0
 
         held = self._held_asset()
-        # Drawdown guard: liquidate, sit out (checked on any line; the sell
-        # itself happens on the held asset's line).
-        if held is not None and dd > GUARD:
+        if held is not None:
+            return self._manage_position(asset, eq, dd, held)
+        return self._try_enter(asset, eq)
+
+    def _manage_position(self, asset, eq, dd, held):
+        """Holding a position: drawdown guard, crash fuse, trailing stop.
+        The guard is checked on any line (its sell happens on the held
+        asset's line); the fuse and the stop only on that asset's line."""
+        # Drawdown guard: liquidate, sit out.
+        if dd > GUARD:
             self.cooldown_until = self.step_idx + COOLDOWN
             if asset == held:
                 return self._sell(asset, eq)
             return HOLD
-        if held is not None:
-            if asset != held:
-                return HOLD
-            # Crash fuse on a violent single candle.
-            if self._last_ret(asset) < SHOCK:
-                return self._sell(asset, eq)
-            # Trailing stop off the peak close since entry.
-            peak = self.trail_peak.get(asset)
-            if peak is None:
-                self.trail_peak[asset] = close_px
-            else:
-                peak = max(peak, close_px)
-                self.trail_peak[asset] = peak
-                if math.log(close_px / peak) < -TRAIL:
-                    return self._sell(asset, eq)
+        if asset != held:
             return HOLD
+        # Crash fuse on a violent single candle.
+        if self._last_ret(asset) < SHOCK:
+            return self._sell(asset, eq)
+        # Trailing stop off the peak close since entry.
+        peak = self.trail_peak.get(asset)
+        if peak is None:
+            self.trail_peak[asset] = self.latest[asset]
+        else:
+            peak = max(peak, self.latest[asset])
+            self.trail_peak[asset] = peak
+            if math.log(self.latest[asset] / peak) < -TRAIL:
+                return self._sell(asset, eq)
+        return HOLD
 
-        # Flat: no buys in the tail, none during cooldown.
+    def _try_enter(self, asset, eq):
+        """Flat: buy the strongest trend, or the eligibility probe.
+        No buys in the tail, none during cooldown."""
         if self.step_idx >= WINDOW_STEPS - NO_BUY_TAIL or self.step_idx < self.cooldown_until:
             return HOLD
         r12 = {a: self._ret(a, 48) for a in UNIVERSE}
